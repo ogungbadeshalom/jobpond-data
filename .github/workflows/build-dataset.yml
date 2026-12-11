@@ -1,0 +1,49 @@
+name: build-dataset
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'   # weekly: Monday 03:00 UTC
+  workflow_dispatch:       # manual trigger
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch manifest
+        run: |
+          curl -s https://storage.stapply.ai/jobs/v1/manifest.json -o out-manifest.json
+          python3 -c "import json; m=json.load(open('out-manifest.json')); print('ATS platforms:', len(m['by_ats'])); print('total jobs:', m['stats']['total_jobs'])"
+
+      - name: Filter small slices (US+remote only)
+        run: |
+          mkdir -p out
+          for ats in taleo adp icims greenhouse; do
+            echo "== $ats =="
+            curl -sL "https://storage.stapply.ai/jobs/v1/$ats/jobs.csv" -o "raw_$ats.csv" \
+              && python3 scripts/filter_slice.py "$ats" "raw_$ats.csv" "out/$ats.csv.gz" \
+              && rm -f "raw_$ats.csv" || echo "FAILED $ats (continuing)"
+          done
+
+      - name: Filter Workday slice (6.2G, streamed — never saved raw)
+        run: |
+          curl -sL "https://storage.stapply.ai/jobs/v1/workday/jobs.csv" \
+            | python3 scripts/stream_filter.py workday out/workday.csv.gz
+
+      - name: Ship as release assets
+        run: |
+          cp out-manifest.json out/manifest.json
+          TAG="data-$(date +%Y-%m-%d)"
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" \
+            --title "JobPond dataset $TAG" \
+            --notes "Stapply 9M-job CC0 dataset filtered to US+remote rows per ATS slice. Weekly rebuild." || true
+        env:
+          GH_TOKEN: ${{ github.token }}
